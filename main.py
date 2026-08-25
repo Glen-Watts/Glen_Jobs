@@ -1,8 +1,10 @@
+import html
 import os
 import re
 import smtplib
 import sqlite3
 import subprocess
+import sys
 import time
 import zipfile
 from email.message import EmailMessage
@@ -21,6 +23,25 @@ AI_API_KEY = os.getenv("AI_API_KEY")
 SENDER_EMAIL = os.getenv("SENDER_EMAIL")
 SENDER_PASSWORD = os.getenv("SENDER_PASSWORD")
 RECEIVER_EMAIL = os.getenv("RECEIVER_EMAIL")
+ADDITIONAL_RECEIVER_EMAILS = [
+    "oscarhickman7@hotmail.co.uk",
+]
+
+
+def get_receiver_emails() -> list[str]:
+    """Return recipient emails combining RECEIVER_EMAIL and additional recipients."""
+    recipients = []
+    if RECEIVER_EMAIL:
+        for addr in RECEIVER_EMAIL.split(","):
+            cleaned = addr.strip()
+            if cleaned and cleaned not in recipients:
+                recipients.append(cleaned)
+    for addr in ADDITIONAL_RECEIVER_EMAILS:
+        cleaned = addr.strip()
+        if cleaned and cleaned not in recipients:
+            recipients.append(cleaned)
+    return recipients
+
 
 # Optional second-pass quality critic: feeds the drafted CV/letter back to
 # Gemini under a skeptical-recruiter persona to catch remaining AI tells.
@@ -48,10 +69,11 @@ DB_PATH = Path("jobs.db")
 # has no qualifications for. Kept small to stay within the SerpAPI free-tier
 # monthly search quota (250/month, shared across every run this cron makes).
 JOB_QUERIES = [
+    "Assistant Store Manager",
+    "Duty Manager",
     "Customer Service Manager",
-    "Assistant Manager",
     "Compliance Officer",
-    "Data Analyst Apprentice",
+    "Cashier Customer Advisor",
 ]
 JOB_LOCATIONS = [
     "Durham, England",
@@ -68,6 +90,9 @@ DATE_POSTED_CHIP = "date_posted:week"
 STATUS_PROCESSED = "processed"
 STATUS_UNSUITABLE = "unsuitable"
 STATUS_FAILED = "failed"
+STATUS_APPLIED = "applied"
+STATUS_INTERVIEW = "interview"
+STATUS_REJECTED = "rejected"
 
 
 def init_db():
@@ -93,6 +118,32 @@ def init_db():
         )
     conn.commit()
     conn.close()
+
+
+def update_job_status(job_id: str, new_status: str) -> bool:
+    """Update tracking status for a job (e.g. applied, interview, rejected)."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE jobs SET status = ? WHERE job_id = ?", (new_status, job_id))
+    rows_affected = c.rowcount
+    conn.commit()
+    conn.close()
+    return rows_affected > 0
+
+
+def get_tracked_jobs(limit: int = 50) -> list[dict]:
+    """Retrieve recent tracked jobs from the database."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    c.execute(
+        "SELECT job_id, title, company, link, status, date_found "
+        "FROM jobs ORDER BY date_found DESC LIMIT ?",
+        (limit,),
+    )
+    rows = [dict(row) for row in c.fetchall()]
+    conn.close()
+    return rows
 
 
 def job_exists(job_id):
@@ -234,6 +285,15 @@ def tailor_application(job_title, company, description, base_cv, extra_instructi
        Include \section{{SUMMARY}}, \section{{WORK EXPERIENCE}},
        \section{{EDUCATION}}, and \section{{SKILLS}}.
        Use \begin{{itemize}} for bullets.
+       - ATS KEYWORD OPTIMISATION: Identify 3-5 core operational skills and
+         responsibilities from JOB DESCRIPTION (e.g. cash reconciliation,
+         shift leadership, stock control, loss prevention, AML / regulatory
+         compliance, customer escalations, rota planning) and weave these terms
+         naturally into \section{{SUMMARY}} and WORK EXPERIENCE bullets wherever
+         supported by BASE CV.
+       - \section{{SUMMARY}}: 2-3 focused lines directly positioning Glen's
+         cash accountability, lone-working responsibility, and compliance
+         management for this specific vacancy.
        - For every job in WORK EXPERIENCE and every entry in EDUCATION that
          gets full detail, start it with exactly this macro (already defined
          in the template, do not redefine it):
@@ -568,6 +628,57 @@ def build_application_pdfs(job, base_cv, cv_template, letter_template):
     return STATUS_PROCESSED
 
 
+def extract_job_links(raw_job: dict) -> list[tuple[str, str]]:
+    """Extract all available application and reference links for a job from SerpAPI."""
+    links: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    apply_options = raw_job.get("apply_options")
+    if isinstance(apply_options, list):
+        for opt in apply_options:
+            if isinstance(opt, dict):
+                title = opt.get("title", "Apply")
+                link = opt.get("link", "").strip()
+                if link and link not in seen:
+                    links.append((title, link))
+                    seen.add(link)
+
+    share_link = raw_job.get("share_link")
+    if share_link and isinstance(share_link, str):
+        share_link = share_link.strip()
+        if share_link and share_link not in seen:
+            links.append(("Google Jobs Link", share_link))
+            seen.add(share_link)
+
+    link = raw_job.get("link")
+    if link and isinstance(link, str):
+        link = link.strip()
+        if link and link not in seen:
+            links.append(("Job Posting", link))
+            seen.add(link)
+
+    related_links = raw_job.get("related_links")
+    if isinstance(related_links, list):
+        for rel in related_links:
+            if isinstance(rel, dict):
+                title = rel.get("text", "Related Link")
+                rlink = rel.get("link", "").strip()
+                if rlink and rlink not in seen:
+                    links.append((title, rlink))
+                    seen.add(rlink)
+
+    if not links:
+        job_id = raw_job.get("job_id")
+        if job_id and isinstance(job_id, str):
+            g_link = (
+                f"https://www.google.com/search?ibp=htl;jobs#fpstate=tldetail"
+                f"&htidocid={job_id}"
+            )
+            links.append(("Google Jobs", g_link))
+
+    return links
+
+
 def process_jobs():
     if not OUTPUT_DIR.exists():
         OUTPUT_DIR.mkdir()
@@ -595,10 +706,14 @@ def process_jobs():
         if not job_id or job_exists(job_id):
             continue
 
+        job_links = extract_job_links(raw_job)
+        primary_link = job_links[0][1] if job_links else "No link"
+
         job = {
             "title": raw_job.get("title"),
             "company": raw_job.get("company_name"),
-            "link": raw_job.get("related_links", [{}])[0].get("link", "No link"),
+            "link": primary_link,
+            "all_links": job_links,
             "description": raw_job.get("description", ""),
         }
 
@@ -617,14 +732,111 @@ def process_jobs():
     return processed_jobs
 
 
+def build_email_html(processed_jobs: list[dict]) -> str:
+    """Build responsive HTML email content for review queue."""
+    if not processed_jobs:
+        return (
+            "<html><body style='font-family:sans-serif;padding:20px;color:#333;'>"
+            "<h2>Job Search: No New Roles Found Today</h2>"
+            "<p>No new job listings matched your search criteria today.</p>"
+            "</body></html>"
+        )
+
+    role_word = "role" if len(processed_jobs) == 1 else "roles"
+    job_cards = []
+
+    for j in processed_jobs:
+        title = html.escape(j.get("title", "Untitled Role"))
+        company = html.escape(j.get("company", "Unknown Company"))
+        letter_preview = html.escape(
+            j.get("letter_preview", "(preview unavailable)")
+        ).replace("\n", "<br>")
+
+        all_links = j.get("all_links") or []
+        links_html = []
+        if all_links:
+            for l_title, l_url in all_links:
+                esc_title = html.escape(l_title)
+                esc_url = html.escape(l_url, quote=True)
+                links_html.append(
+                    f'<a href="{esc_url}" style="display:inline-block;padding:8px 14px;'
+                    f"background-color:#0b57d0;color:#ffffff;text-decoration:none;"
+                    f"border-radius:4px;font-weight:600;font-size:13px;margin-right:8px;"
+                    f'margin-bottom:6px;">{esc_title} &rarr;</a>'
+                )
+        elif j.get("link"):
+            esc_url = html.escape(j["link"], quote=True)
+            links_html.append(
+                f'<a href="{esc_url}" style="display:inline-block;padding:8px 14px;'
+                f"background-color:#0b57d0;color:#ffffff;text-decoration:none;"
+                f'border-radius:4px;font-weight:600;font-size:13px;">'
+                f"View Job Posting &rarr;</a>"
+            )
+
+        links_block = (
+            "".join(links_html)
+            if links_html
+            else '<p style="color:#666;font-size:13px;">No direct link found.</p>'
+        )
+
+        card = (
+            '<div style="background:#ffffff;border:1px solid #e2e8f0;'
+            "border-radius:8px;padding:20px;margin-bottom:20px;"
+            'box-shadow:0 1px 3px rgba(0,0,0,0.05);">'
+            '<div style="margin-bottom:12px;">'
+            f'<h2 style="margin:0 0 4px 0;font-size:18px;color:#0f172a;">{title}</h2>'
+            f'<div style="font-size:14px;color:#64748b;font-weight:600;">{company}'
+            "</div></div>"
+            f'<div style="margin:14px 0;">{links_block}</div>'
+            '<div style="margin-top:16px;background:#f8fafc;border-left:3px solid '
+            '#0b57d0;padding:14px 16px;border-radius:0 6px 6px 0;">'
+            '<div style="font-size:11px;font-weight:700;color:#475569;'
+            'text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px;">'
+            "Draft Cover Letter Preview</div>"
+            '<div style="font-size:13px;line-height:1.6;color:#1e293b;'
+            f'font-family:Georgia,serif;">{letter_preview}</div>'
+            "</div></div>"
+        )
+        job_cards.append(card)
+
+    cards_joined = "\n".join(job_cards)
+
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1.0'></head>"
+        "<body style=\"margin:0;padding:20px;background-color:#f1f5f9;"
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;\">"
+        "<div style='max-width:680px;margin:0 auto;'>"
+        "<div style='background:#0f172a;color:#ffffff;padding:20px 24px;"
+        "border-radius:8px 8px 0 0;'>"
+        "<h1 style='margin:0 0 6px 0;font-size:20px;font-weight:700;'>"
+        "Job Applications Daily Review</h1>"
+        f"<p style='margin:0;font-size:13px;color:#94a3b8;'>{len(processed_jobs)} "
+        f"{role_word} matched today. Tailored PDFs attached (zipped).</p></div>"
+        "<div style='background:#fef3c7;border:1px solid #fde68a;color:#92400e;"
+        "padding:12px 18px;font-size:13px;line-height:1.4;'>"
+        "<strong>Review Notice:</strong> These applications are AI-drafted. "
+        "Review each cover letter and CV before submitting.</div>"
+        f"<div style='padding:20px 0;'>{cards_joined}</div>"
+        "<div style='text-align:center;font-size:12px;color:#94a3b8;padding:10px 0;'>"
+        "Generated by Job Search Automation Engine</div></div></body></html>"
+    )
+
+
 def send_email(processed_jobs):
+    recipients = get_receiver_emails()
+    if not recipients:
+        print("No recipient emails configured.")
+        return
+
     msg = EmailMessage()
     msg["From"] = SENDER_EMAIL
-    msg["To"] = RECEIVER_EMAIL
+    msg["To"] = ", ".join(recipients)
 
     if not processed_jobs:
         msg["Subject"] = "Job Search: No New Roles Found Today"
         msg.set_content("No new job listings were found today.")
+        msg.add_alternative(build_email_html([]), subtype="html")
     else:
         role_word = "role" if len(processed_jobs) == 1 else "roles"
         msg["Subject"] = (
@@ -645,7 +857,13 @@ def send_email(processed_jobs):
         for j in processed_jobs:
             body += "-" * 60 + "\n"
             body += f"{j['title']} at {j['company']}\n"
-            body += f"Job posting: {j['link']}\n\n"
+            if j.get("all_links") and len(j["all_links"]) > 1:
+                body += "Job posting links:\n"
+                for title, link in j["all_links"]:
+                    body += f"  - {title}: {link}\n"
+                body += "\n"
+            else:
+                body += f"Job posting: {j['link']}\n\n"
             body += "Draft cover letter:\n"
             body += j.get("letter_preview", "(preview unavailable)") + "\n\n"
         body += "-" * 60 + "\n"
@@ -655,6 +873,7 @@ def send_email(processed_jobs):
         )
 
         msg.set_content(body)
+        msg.add_alternative(build_email_html(processed_jobs), subtype="html")
 
         with open(zip_name, "rb") as f:
             file_data = f.read()
@@ -676,6 +895,25 @@ def send_email(processed_jobs):
 
 if __name__ == "__main__":
     init_db()
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "--list":
+            jobs = get_tracked_jobs()
+            print(f"Tracked jobs ({len(jobs)}):")
+            for j in jobs:
+                print(
+                    f"[{j['status'].upper()}] {j['job_id']}: {j['title']} "
+                    f"at {j['company']} ({j['date_found']})"
+                )
+            sys.exit(0)
+        elif sys.argv[1] == "--set-status" and len(sys.argv) == 4:
+            target_job_id, new_status = sys.argv[2], sys.argv[3]
+            updated = update_job_status(target_job_id, new_status)
+            if updated:
+                print(f"Updated status for {target_job_id} to '{new_status}'")
+            else:
+                print(f"Job ID {target_job_id} not found.")
+            sys.exit(0)
+
     jobs_done = process_jobs()
     send_email(jobs_done)
     print("Done.")

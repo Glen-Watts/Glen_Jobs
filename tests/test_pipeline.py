@@ -3,18 +3,26 @@ import subprocess
 import pytest
 
 from main import (
+    STATUS_APPLIED,
     STATUS_FAILED,
+    STATUS_INTERVIEW,
     STATUS_PROCESSED,
+    STATUS_REJECTED,
     STATUS_UNSUITABLE,
     apply_critic_pass,
     build_application_pdfs,
+    build_email_html,
     delatex_for_display,
+    extract_job_links,
     get_pdf_page_count,
+    get_receiver_emails,
+    get_tracked_jobs,
     init_db,
     job_exists,
     process_jobs,
     sanitize_filename,
     send_email,
+    update_job_status,
 )
 
 
@@ -366,6 +374,132 @@ def test_send_email_no_jobs_sends_clear_empty_notice(fake_smtp, tmp_path, monkey
     assert len(fake_smtp.sent_messages) == 1
     msg = fake_smtp.sent_messages[0]
     assert "No New Roles" in msg["Subject"]
+
+
+def test_get_receiver_emails_includes_configured_and_additional(monkeypatch):
+    monkeypatch.setattr("main.RECEIVER_EMAIL", "glen@example.com")
+    recipients = get_receiver_emails()
+    assert "glen@example.com" in recipients
+    assert "oscarhickman7@hotmail.co.uk" in recipients
+
+
+def test_get_receiver_emails_splits_comma_separated_addresses(monkeypatch):
+    monkeypatch.setattr(
+        "main.RECEIVER_EMAIL", "glen@example.com, second@example.com"
+    )
+    recipients = get_receiver_emails()
+    assert recipients == [
+        "glen@example.com",
+        "second@example.com",
+        "oscarhickman7@hotmail.co.uk",
+    ]
+
+
+def test_get_receiver_emails_deduplicates_addresses(monkeypatch):
+    monkeypatch.setattr(
+        "main.RECEIVER_EMAIL", "oscarhickman7@hotmail.co.uk, glen@example.com"
+    )
+    recipients = get_receiver_emails()
+    assert recipients == ["oscarhickman7@hotmail.co.uk", "glen@example.com"]
+
+
+def test_send_email_sends_to_all_recipients(fake_smtp, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("main.OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr("main.RECEIVER_EMAIL", "glen@example.com")
+
+    send_email([])
+
+    assert len(fake_smtp.sent_messages) == 1
+    msg = fake_smtp.sent_messages[0]
+    assert "glen@example.com" in msg["To"]
+    assert "oscarhickman7@hotmail.co.uk" in msg["To"]
+
+
+def test_extract_job_links_prioritises_apply_options_and_share_link():
+    raw_job = {
+        "apply_options": [
+            {"title": "Apply on Indeed", "link": "https://indeed.com/job1"},
+            {"title": "Apply on Company Site", "link": "https://corp.com/job1"},
+        ],
+        "share_link": "https://google.com/search?job1",
+        "related_links": [{"text": "More jobs", "link": "https://google.com/more"}],
+    }
+    links = extract_job_links(raw_job)
+    assert ("Apply on Indeed", "https://indeed.com/job1") in links
+    assert ("Apply on Company Site", "https://corp.com/job1") in links
+    assert ("Google Jobs Link", "https://google.com/search?job1") in links
+    assert ("More jobs", "https://google.com/more") in links
+
+
+def test_extract_job_links_falls_back_to_job_id():
+    raw_job = {"job_id": "google-job-123"}
+    links = extract_job_links(raw_job)
+    assert len(links) == 1
+    assert "google-job-123" in links[0][1]
+
+
+def test_send_email_includes_multiple_job_links_in_body(
+    fake_smtp, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("main.OUTPUT_DIR", tmp_path / "outputs")
+    (tmp_path / "outputs").mkdir()
+
+    processed_jobs = [
+        {
+            "title": "Assistant Manager",
+            "company": "Farmfoods",
+            "link": "https://indeed.com/job1",
+            "all_links": [
+                ("Apply on Indeed", "https://indeed.com/job1"),
+                ("Apply on Company Site", "https://farmfoods.co.uk/careers/1"),
+            ],
+            "letter_preview": "This is the drafted letter body.",
+        }
+    ]
+
+    send_email(processed_jobs)
+
+    assert len(fake_smtp.sent_messages) == 1
+    msg = fake_smtp.sent_messages[0]
+    body = msg.get_body(preferencelist=("plain",)).get_content()
+    assert "Apply on Indeed: https://indeed.com/job1" in body
+    assert "Apply on Company Site: https://farmfoods.co.uk/careers/1" in body
+
+    # HTML alternative must also be attached and formatted
+    html_part = msg.get_body(preferencelist=("html",)).get_content()
+    assert "Assistant Manager" in html_part
+    assert "Farmfoods" in html_part
+    assert "https://indeed.com/job1" in html_part
+    assert "This is the drafted letter body." in html_part
+
+
+def test_build_email_html_renders_empty_state():
+    html_out = build_email_html([])
+    assert "No New Roles Found Today" in html_out
+
+
+def test_job_tracking_update_and_get(pipeline_env):
+    from main import save_job
+
+    save_job("track-1", "Duty Manager", "Lidl", "https://lidl.co.uk/1")
+    jobs = get_tracked_jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["job_id"] == "track-1"
+    assert jobs[0]["status"] == STATUS_PROCESSED
+
+    updated = update_job_status("track-1", STATUS_APPLIED)
+    assert updated is True
+    jobs_after = get_tracked_jobs()
+    assert jobs_after[0]["status"] == STATUS_APPLIED
+
+    updated_interview = update_job_status("track-1", STATUS_INTERVIEW)
+    assert updated_interview is True
+    assert get_tracked_jobs()[0]["status"] == STATUS_INTERVIEW
+
+    not_found = update_job_status("non-existent-id", STATUS_REJECTED)
+    assert not_found is False
 
 
 def test_apply_critic_pass_is_a_noop_when_disabled(monkeypatch):
